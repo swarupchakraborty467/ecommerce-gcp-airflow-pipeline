@@ -1,4 +1,5 @@
 # End-to-End E-Commerce Data Pipeline & Executive BI (v1)
+> **Looking for the v2 upgrade?** Jump straight to [v2: Live-Simulated Incremental ELT (Milestones 1A & 1B) →](#v2-upgrade)
 
 An automated batch data engineering and analytics pipeline built on **Google Cloud Platform (BigQuery & GCS)**, **Apache Airflow**, **Docker**, and **Looker Studio** using the Brazilian Olist E-Commerce dataset (~100k orders).
 
@@ -101,9 +102,6 @@ An automated batch data engineering and analytics pipeline built on **Google Clo
 
 ---
 
-> **Looking for the v2 upgrade?** Jump straight to [v2: Live-Simulated Incremental ELT (Milestones 1A & 1B) →](#v2-upgrade)
-
----
 
 <a id="v2-upgrade"></a>
 
