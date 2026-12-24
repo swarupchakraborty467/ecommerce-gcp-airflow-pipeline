@@ -98,3 +98,58 @@ An automated batch data engineering and analytics pipeline built on **Google Clo
    Open `http://localhost:8080` in your browser and trigger `ecommerce_gcp_etl_pipeline`.
 
 ---
+
+---
+
+> **Looking for the v2 upgrade?** Jump straight to [v2: Live-Simulated Incremental ELT (Milestones 1A & 1B) →](#v2-upgrade)
+
+---
+
+<a id="v2-upgrade"></a>
+
+## v2 Upgrade: Live-Simulated Incremental ELT (In Progress)
+
+After shipping **v1** (static batch Medallion ELT), I am upgrading this pipeline one real-world engineering hurdle at a time—documenting each **Problem → Fix → Verified Result** before moving to the next milestone.
+
+| Milestone | Status | Focus |
+| :--- | :--- | :--- |
+| **1A. Timeline Alignment** | ✅ Done | Shift historical Olist baseline to November 25, 2026 |
+| **1B. Daily Event Producer** | ✅ Done | Synthetic daily order & state-transition generator to GCS |
+| **2. Incremental Upserts** | ⏳ Planned | Replace `WRITE_TRUNCATE` with BigQuery `MERGE` & partitioned `fact_orders` |
+| **3. Data Quality Gates** | ⏳ Planned | Automated `BigQueryCheckOperator` assertions before BI refresh |
+| **4. DAG Modularization** | ⏳ Planned | Airflow `TaskGroup`s and externalized Jinja `.sql` templates |
+| **5. Backfill & Live BI** | ⏳ Planned | Multi-day idempotency backfill and rolling Looker Studio windows |
+
+---
+
+### Milestone 1A: Historical Timeline Alignment (Static 2018 → Live 2026)
+
+* **Code:** [`sql/migrations/01_shift_baseline_to_2026.sql`](./sql/migrations/01_shift_baseline_to_2026.sql)
+* **The Hurdle:** With 2016–2018 timestamps, warehouse queries using `CURRENT_DATE()` and Looker Studio filters like *Last 7 Days* or *Last 30 Days* return zero rows. RFM recency had to rely on `MAX(order_date)` as a workaround.
+* **The Fix:** Executed a one-time BigQuery SQL migration shifting all order timestamps forward by the exact day gap between the dataset's latest order and **`2026-11-25`**, creating `raw_ecommerce.stg_orders_shifted` while preserving weekday seasonality, delivery durations, and open (`approved` / `shipped` / `invoiced` / `processing`) orders.
+* **Hurdles Caught & Resolved:**
+  * **Compute-Storage Region Isolation:** BigQuery Studio defaulted to `US` while the project datasets reside in `asia-south1`, triggering `Not found: Dataset ... was not found in location US`. Fixed by aligning the query processing location explicitly to `asia-south1`.
+  * **Dataset Naming Drift:** Corrected legacy `staging` table references to the actual `raw_ecommerce` dataset name.
+* **Verified Result:**
+  * Timeline: **`2024-10-13` → `2026-11-25`**
+  * Total orders: **`99,441`**
+  * Open orders retained for live status progression: **`2,963`**
+
+---
+
+### Milestone 1B: Synthetic Daily Order & State-Transition Generator
+
+* **Code:** [`scripts/generate_daily_orders.py`](./scripts/generate_daily_orders.py) | [`docker-compose.yaml`](./docker-compose.yaml)
+* **The Hurdle:** An archived Kaggle dataset has no live checkout server—and real e-commerce pipelines don't only receive new orders; they also receive **late-arriving state updates** (orders created days ago as `approved` updating to `shipped` or `delivered` today).
+* **The Fix:** Built a deterministic Python event producer parameterized by execution date (`--date YYYY-MM-DD`, seeded with `random.Random(run_date_str)`) and mounted `./scripts` into the Airflow Docker containers (`${AIRFLOW_PROJ_DIR:-.}/scripts:/opt/airflow/scripts`) so it reuses existing GCP credentials and dependencies:
+  * Advances up to **95 open orders** from `raw_ecommerce.stg_orders_shifted` into `shipped` (20%) or `delivered` (80%), injecting **~7% late deliveries** so SLA metrics move realistically.
+  * Generates **65–110 new orders** per day sampling real product IDs, sellers, pricing, and Brazilian geographies, with **~15% returning `customer_unique_id`s** (and fresh per-order `customer_id`s matching Olist's schema) so repeat-buyer RFM cohorts evolve naturally.
+  * Uploads date-partitioned CSVs directly to `gs://ecommerce-analytics-lake-nov26/daily_batches/dt=YYYY-MM-DD/`.
+* **Hurdles Caught & Resolved:**
+  * **GCS Bucket Validation Error:** Left placeholder angle brackets (`<ecommerce-analytics-lake-nov26>`) in `GCS_BUCKET`, causing `ValueError: Bucket names must start and end with a number or letter.` Removed the brackets to unblock uploads.
+  * **Lean Container Execution:** Converted BigQuery results via `[dict(row) for row in ...result()]` into Pandas DataFrames to avoid adding extra `db-dtypes` package overhead inside the Airflow image.
+* **Verified Result (Day 1 Run: `--date 2026-11-26`):**
+  * `daily_batches/dt=2026-11-26/orders.csv` — **`197` rows** (`95` state updates + `102` new orders)
+  * `daily_batches/dt=2026-11-26/order_items.csv` — **`117` rows**
+  * `daily_batches/dt=2026-11-26/order_payments.csv` — **`102` rows**
+  * `daily_batches/dt=2026-11-26/customers.csv` — **`102` rows**
