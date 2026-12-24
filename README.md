@@ -113,7 +113,7 @@ After shipping **v1** (static batch Medallion ELT), I am upgrading this pipeline
 | :--- | :--- | :--- |
 | **1A. Timeline Alignment** | ✅ Done | Shift historical Olist baseline to November 25, 2026 |
 | **1B. Daily Event Producer** | ✅ Done | Synthetic daily order & state-transition generator to GCS |
-| **2. Incremental Upserts** | ⏳ Planned | Replace `WRITE_TRUNCATE` with BigQuery `MERGE` & partitioned `fact_orders` |
+| **2. Incremental Upserts** | ✅ Done | Replace `WRITE_TRUNCATE` with BigQuery `MERGE` & partitioned `fact_orders` |
 | **3. Data Quality Gates** | ⏳ Planned | Automated `BigQueryCheckOperator` assertions before BI refresh |
 | **4. DAG Modularization** | ⏳ Planned | Airflow `TaskGroup`s and externalized Jinja `.sql` templates |
 | **5. Backfill & Live BI** | ⏳ Planned | Multi-day idempotency backfill and rolling Looker Studio windows |
@@ -151,3 +151,43 @@ After shipping **v1** (static batch Medallion ELT), I am upgrading this pipeline
   * `daily_batches/dt=2026-11-26/order_items.csv` — **`117` rows**
   * `daily_batches/dt=2026-11-26/order_payments.csv` — **`102` rows**
   * `daily_batches/dt=2026-11-26/customers.csv` — **`102` rows**
+---
+
+### Milestone 2: Incremental BigQuery `MERGE` Upserts & Live RFM
+
+* **Status:** SQL Complete (Committed locally; automated execution & validation wired in Milestone 4)
+* **Code:**
+  * [`sql/raw/merge_raw_daily.sql`](./sql/raw/merge_raw_daily.sql)
+  * [`sql/silver/merge_dim_customers.sql`](./sql/silver/merge_dim_customers.sql)
+  * [`sql/gold/merge_fact_orders.sql`](./sql/gold/merge_fact_orders.sql)
+  * [`sql/gold/refresh_agg_customer_rfm.sql`](./sql/gold/refresh_agg_customer_rfm.sql)
+
+* **The Hurdle:** Moving from a static v1 batch (`WRITE_TRUNCATE`) to daily incremental batches creates three production failure modes:
+  1. **Wasted Compute & Lost State:** Full-table overwrites rescan the entire warehouse daily and wipe historical records when only ~100–200 rows changed.
+  2. **Repeated Open-Order Trap:** If daily `shipped`/`delivered` updates are not merged back into `raw_ecommerce.stg_orders_shifted`, the next day's generator run picks the exact same 95 open orders again.
+  3. **Missing Historical Line Items:** Late delivery updates only arrive in `orders.csv` (not `order_items.csv` or `order_payments.csv`), so base item/payment tables must accumulate new rows incrementally for downstream joins to succeed.
+
+* **The Fix:** Audited live schemas and data types via BigQuery `INFORMATION_SCHEMA.COLUMNS` (across `raw_ecommerce`, `analytics_silver`, and `analytics_gold`) to prevent type-mismatch regressions or Looker Studio breakage, then designed a two-stage incremental `MERGE` architecture:
+
+```text
+GCS (daily_batches/dt={{ ds }}/)
+   │  WRITE_TRUNCATE (~100–200 rows/day)
+   ▼
+raw_ecommerce.stg_*_daily          ← Disposable daily landing tables
+   │  Idempotent BigQuery MERGE
+   ▼
+raw_ecommerce.stg_orders_shifted   ← Updated state (prevents re-picking open orders)
+raw_ecommerce.stg_items / stg_payments / stg_customers
+   │  Idempotent BigQuery MERGE (preserving existing 12-column Gold schema)
+   ▼
+analytics_silver.dim_customers  →  analytics_gold.fact_orders  →  analytics_gold.agg_customer_rfm
+```
+
+* **What Each Script Does:**
+  * **`merge_raw_daily.sql`:** Upserts `stg_orders_daily` into `stg_orders_shifted` on `order_id` (updating `order_status` and preserving prior timestamps via `COALESCE`), and performs insert-only `MERGE`s on `(order_id, order_item_id)` for `stg_items`, `(order_id, payment_sequential)` for `stg_payments`, and `customer_id` for `stg_customers`.
+  * **`merge_dim_customers.sql`:** Insert-only `MERGE` into `analytics_silver.dim_customers` on `customer_id`, standardizing `customer_city` (`INITCAP(TRIM(...))`) and `customer_state` (`UPPER(TRIM(...))`).
+  * **`merge_fact_orders.sql`:** Upserts only orders delivered in the current daily batch into `analytics_gold.fact_orders` (one row per delivered `order_id`, matching all 12 existing columns including `actual_delivery_days`, `delivery_sla_delta_days`, `gross_item_value`, `total_shipping_cost`, `order_total_value`, `total_items`, and `payment_methods`).
+  * **`refresh_agg_customer_rfm.sql`:** Rebuilds `analytics_gold.agg_customer_rfm` with `recency_days` anchored dynamically to `CURRENT_DATE()` instead of v1's static `MAX(order_date)` workaround, scoring cohorts via `NTILE(5)` into four customer segments (`Champions / High Value`, `Loyal Customers`, `At-Risk`, `Churned`).
+
+* **Why These Queries Aren't Run Manually Yet:** All `MERGE` scripts read from the disposable `raw_ecommerce.stg_*_daily` landing tables, which Apache Airflow will populate automatically from `dt={{ ds }}` GCS batches once orchestrated in **Milestone 4**.
+* **Progress Logged:** All 4 SQL scripts added and committed on `feat/v2-live-incremental` (`4e0e7e3` — `4 files changed, 182 insertions(+)`); end-to-end execution and `BigQueryCheckOperator` verification will be documented under Milestones 3 & 4.
